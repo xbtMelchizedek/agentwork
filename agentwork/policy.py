@@ -32,6 +32,7 @@ _HEX32 = re.compile(r"^0x[0-9a-f]{64}$")
 _ADDR = re.compile(r"^0x[0-9a-f]{40}$")
 _NONCE = re.compile(r"^[0-9a-f]{16,64}$")
 _SCORE = re.compile(r"^(0|[1-9][0-9]{0,8})(\.[0-9]{1,6})?$")
+_SCORE_CAP = Decimal(10) ** 9  # _SCORE allows at most 9 integer digits
 _FIELDS = {"v", "issuer", "room", "issued", "expires", "nonce", "prev", "intents", "max_per_min_per_did",
            "template_dids", "min_score_to_show", "hide_flagged", "fee", "scoring"}
 _REQUIRED = _FIELDS - {"expires", "prev"}
@@ -62,6 +63,8 @@ def score_str(x: float | int | str) -> str:
     except InvalidOperation:
         raise PolicyError(f"score must be a number, got {x!r}") from None
     _req(d.is_finite() and d >= 0, f"score must be a finite number >= 0, got {x!r}")
+    # bound before quantize: at 28-digit context precision, quantizing 1e30 raises decimal.InvalidOperation
+    _req(d < _SCORE_CAP, f"score {x!r} out of range")
     _req(d == d.quantize(Decimal("0.000001")), f"score {x!r} has more than 6 decimal places")
     s = format(d.normalize(), "f")
     _req(_score(s), f"score {x!r} out of range")

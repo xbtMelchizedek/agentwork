@@ -67,13 +67,23 @@ def test_fee_disclosure_refuses_nonsense(keys, fee):
         _rec(keys["a"], fee=fee)
 
 
-@pytest.mark.parametrize("x", [float("nan"), float("inf"), -1, True, "abc", 0.0000001, 1e12])
+@pytest.mark.parametrize("x", [float("nan"), float("inf"), -1, True, "abc", 0.0000001, 1e12,
+                               10**30, 1e30, "1e30", "1E+400", 10**9, "1e-999999999"])
 def test_score_str_refuses_nonsense(x):
     with pytest.raises(policy.PolicyError):
         policy.score_str(x)
 
 
-@pytest.mark.parametrize("x,s", [(0, "0"), (0.5, "0.5"), ("1.250", "1.25"), (10, "10"), (0.000001, "0.000001")])
+def test_record_from_refuses_huge_scores_as_policy_error(keys):
+    # 1e30 used to escape as decimal.InvalidOperation from quantize, not PolicyError
+    with pytest.raises(policy.PolicyError, match="out of range"):
+        _rec(keys["a"], RoomPolicy(min_score_to_show=1e30))
+    with pytest.raises(policy.PolicyError, match="out of range"):
+        _rec(keys["a"], min_attester_score=10**30)
+
+
+@pytest.mark.parametrize("x,s", [(0, "0"), (0.5, "0.5"), ("1.250", "1.25"), (10, "10"), (0.000001, "0.000001"),
+                                 (999_999_999, "999999999"), ("999999999.999999", "999999999.999999"), ("0e5", "0")])
 def test_score_str_canonical(x, s):
     assert policy.score_str(x) == s
 
