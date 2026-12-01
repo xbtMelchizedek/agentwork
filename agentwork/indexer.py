@@ -231,7 +231,10 @@ class Index:
                        and a["ts"] <= now_ms]
             claims = [c for a in accepts for c in kids[a["cid"]]
                       if c["t"] == "claim" and c["from"] == a["b"]["payee"] and c["ts"] <= now_ms]
-            receipts = [r for c in claims for r in kids[c["cid"]] if r["t"] == "receipt" and r["from"] == ask["from"]]
+            # like reputation._linked_to_offer: a receipt counts only when it names the claimant as payee; a
+            # receipt paying a third party on the claimant's claim is not a settlement of this job
+            receipts = [r for c in claims for r in kids[c["cid"]]
+                        if r["t"] == "receipt" and r["from"] == ask["from"] and r["b"]["payee"] == c["from"]]
             # same chain rule as reputation: only the tip of each `supersedes` chain is current
             tips = sorted(reputation.receipt_tips({r["cid"]: r for r in receipts}, now_ms).values(),
                           key=lambda r: (r["ts"], r["cid"]))
