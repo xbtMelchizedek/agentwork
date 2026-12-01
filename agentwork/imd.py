@@ -79,7 +79,7 @@ def _ms(iso) -> int | None:
         return None
     try:
         return int(datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(timezone.utc).timestamp() * 1000)
-    except ValueError:
+    except (ValueError, OverflowError):  # "0001-01-01T00:00:00+14:00" parses, then overflows converting to UTC
         return None
 
 

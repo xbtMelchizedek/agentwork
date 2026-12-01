@@ -259,3 +259,24 @@ def test_observe_job_drops_bad_chain_id(val):
     rec = imd.observe_job(job, None, records)
     assert rec["reviews"] and all(r["chainId"] is None for r in rec["reviews"])
     assert rec["workRecords"] and all(w["chainId"] is None for w in rec["workRecords"])
+
+
+@pytest.mark.parametrize("iso", ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"])
+def test_observe_job_drops_timestamp_that_overflows_utc(iso, tmp_path, capsys):
+    # before: fromisoformat parsed these, then astimezone(utc) left datetime's 1..9999 year range and
+    # raised OverflowError (not ValueError, not ImdError) out of observe_job; `agentwork imd observe`
+    # crashed with a traceback instead of dropping the bad field like any other unparseable timestamp
+    job = load("job_website.json")
+    job["createdAt"] = job["updatedAt"] = iso
+    rec = imd.observe_job(job)
+    assert rec["ts"] is None and rec["updated"] is None and rec["accepted"] == 2
+    p = tmp_path / "job.json"
+    p.write_text(json.dumps(job))
+    cli(["imd", "observe", "--src", str(p)])
+    assert "unknown time" in capsys.readouterr().out
+
+
+def test_observe_job_keeps_valid_timestamp_with_offset():
+    job = load("job_website.json")
+    job["createdAt"] = "2026-12-01T09:00:00-05:00"
+    assert imd.observe_job(job)["ts"] == imd.observe_job({**job, "createdAt": "2026-12-01T14:00:00Z"})["ts"] == 1796133600000
