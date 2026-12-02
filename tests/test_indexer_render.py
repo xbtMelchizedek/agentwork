@@ -184,6 +184,16 @@ def test_attest_dated_after_now_does_not_mark_job_attested_yet(keys):
     assert idx.jobs(T + 5)[0]["status"] == "settled+attested"
 
 
+def test_attest_dated_after_now_is_not_listed_on_the_job_yet(keys):
+    idx = _job_with_correction(keys, None)  # receipt at T+4, valid third-party attest at T+5
+    early = idx.jobs(T + 4)[0]
+    # as-of, like offers, accepts, claims and receipts: a forward-dated attest was listed on the job
+    # today before it was signed (CLI/board attest count, even while status correctly stayed "settled")
+    assert early["status"] == "settled" and early["attests"] == []
+    later = idx.jobs(T + 5)[0]
+    assert later["status"] == "settled+attested" and len(later["attests"]) == 1 and later["attests"][0]["ts"] == T + 5
+
+
 def test_accept_and_claim_dated_after_now_do_not_advance_job_status_yet(keys):
     idx = _job_with_correction(keys, None)  # ask T, offer T+1, accept T+2, claim T+3, receipt T+4, attest T+5
     # as-of, like the receipt tip and attests: was "claimed" at T+1 and T+2 (a forward-dated claim/accept counted)

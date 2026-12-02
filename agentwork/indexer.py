@@ -251,7 +251,9 @@ class Index:
             ok_keys = {(t["from"], t.get("ref"), t["b"]["payee"]) for t in tips}
             receipts = [r for r in linked if (r["from"], r.get("ref"), r["b"]["payee"]) in ok_keys]
             tip = tips[-1] if tips else None
-            attests = [x for r in receipts for x in kids[r["cid"]] if x["t"] == "attest"]
+            # as-of, like offers, accepts, claims and receipts: an attest dated after now_ms is not signed
+            # yet, so it is not listed on the job (CLI/board attest count) today before it was signed
+            attests = [x for r in receipts for x in kids[r["cid"]] if x["t"] == "attest" and x["ts"] <= now_ms]
             if tip is not None:
                 status = tip["b"]["outcome"]
                 # like reputation._qualifying_receipts: only as-of attests on the tip from DIDs that are neither
