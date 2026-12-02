@@ -233,17 +233,23 @@ class Index:
                       if c["t"] == "claim" and c["from"] == a["b"]["payee"] and c["ts"] <= now_ms]
             # like reputation._linked_to_offer: a receipt counts only when it names the claimant as payee; a
             # receipt paying a third party on the claimant's claim is not a settlement of this job
-            # and its amount (asset and base units) equals the accepted offer's price: an inflated or
-            # mismatched amount is not a settlement of this job either
             offer_of = {a["cid"]: o for o in offers for a in kids[o["cid"]] if a in accepts}
             price_of = {c["cid"]: offer_of[c["ref"]]["b"]["price"] for c in claims}
-            receipts = [r for c in claims for r in kids[c["cid"]]
-                        if r["t"] == "receipt" and r["from"] == ask["from"] and r["b"]["payee"] == c["from"]
-                        and r["b"]["amount"]["asset"] == price_of[c["cid"]]["asset"]
-                        and int(r["b"]["amount"]["amt"]) == int(price_of[c["cid"]]["amt"])]
-            # same chain rule as reputation: only the tip of each `supersedes` chain is current
-            tips = sorted(reputation.receipt_tips({r["cid"]: r for r in receipts}, now_ms).values(),
-                          key=lambda r: (r["ts"], r["cid"]))
+            # as-of, like reputation._receipt_tips: a receipt dated after now_ms is not signed yet, so it is
+            # neither listed nor able to be the tip
+            linked = [r for c in claims for r in kids[c["cid"]]
+                      if r["t"] == "receipt" and r["from"] == ask["from"] and r["b"]["payee"] == c["from"]
+                      and r["ts"] <= now_ms]
+            # same chain rule as reputation: only the tip of each `supersedes` chain is current, and like
+            # _linked_to_offer that tip counts only when its amount (asset and base units) equals the
+            # accepted offer's price. Filtering by amount *before* the walk dropped an inflated correction
+            # and left the earlier matching receipt as tip ("settled+attested") while reputation refused it
+            tips = [t for t in sorted(reputation.receipt_tips({r["cid"]: r for r in linked}, now_ms).values(),
+                                      key=lambda r: (r["ts"], r["cid"]))
+                    if t["b"]["amount"]["asset"] == price_of[t["ref"]]["asset"]
+                    and int(t["b"]["amount"]["amt"]) == int(price_of[t["ref"]]["amt"])]
+            ok_keys = {(t["from"], t.get("ref"), t["b"]["payee"]) for t in tips}
+            receipts = [r for r in linked if (r["from"], r.get("ref"), r["b"]["payee"]) in ok_keys]
             tip = tips[-1] if tips else None
             attests = [x for r in receipts for x in kids[r["cid"]] if x["t"] == "attest"]
             if tip is not None:

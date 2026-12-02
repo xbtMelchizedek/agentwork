@@ -349,10 +349,42 @@ def test_receipt_amount_other_than_the_accepted_offer_price_does_not_settle_the_
     assert job["receipts"] == [] and job["tip"] is None and job["status"] == "claimed"
     from agentwork import reputation
     assert reputation.compute(idx.msgs.values(), T + 10).get(b.did, reputation.Rep(b.did)).score == 0
-    # the matching amount still settles
+    # a later correction with the matching amount still settles (must supersede the inflated tip;
+    # a second root in the same chain is ignored, and dropping the inflated receipt before the
+    # walk would leave this correction with no root)
     ok = codec.build(a, "receipt", R, {"outcome": "settled", "payee": b.did, "amount": {"asset": "FLOP", "amt": str(F)},
-                                       "rail": "flop", "railRef": "0xdef"}, ref=clm["cid"], ts=T + 6)
+                                       "rail": "flop", "railRef": "0xdef", "supersedes": rcp["cid"]},
+                      ref=clm["cid"], ts=T + 6)
     att2 = codec.build(d, "attest", R, {"verdict": "valid", "method": "rerun"}, ref=ok["cid"], ts=T + 7)
     for m in (ok, att2):
         idx.add_line(codec.encode(m))
     assert idx.jobs(T + 10)[0]["status"] == "settled+attested"
+
+
+def test_superseding_receipt_with_mismatched_amount_does_not_keep_the_earlier_tip(keys):
+    a, b, d = keys["a"], keys["b"], keys["d"]
+    R, F = "core/jobs", 10**18
+    ask = codec.build(a, "ask", R, {"task": "t", "budget": {"asset": "FLOP", "max": str(F)}}, ts=T)
+    off = codec.build(b, "offer", R, {"price": {"asset": "FLOP", "amt": str(F)}}, ref=ask["cid"], ts=T + 1)
+    acc = codec.build(a, "accept", R, {"payee": b.did}, ref=off["cid"], ts=T + 2)
+    clm = codec.build(b, "claim", R, {"deliverable": "x"}, ref=acc["cid"], ts=T + 3)
+    rcp = codec.build(a, "receipt", R, {"outcome": "settled", "payee": b.did, "amount": {"asset": "FLOP", "amt": str(F)},
+                                        "rail": "flop", "railRef": "0xabc"}, ref=clm["cid"], ts=T + 4)
+    att = codec.build(d, "attest", R, {"verdict": "valid", "method": "rerun"}, ref=rcp["cid"], ts=T + 5)
+    bad = codec.build(a, "receipt", R, {"outcome": "settled", "payee": b.did, "amount": {"asset": "FLOP", "amt": str(100 * F)},
+                                        "rail": "flop", "railRef": "0xdef", "supersedes": rcp["cid"]},
+                      ref=clm["cid"], ts=T + 6)  # inflates the amount
+    idx = Index()
+    for m in (ask, off, acc, clm, rcp, att, bad):
+        idx.add_line(codec.encode(m))
+    from agentwork import reputation
+    # as-of, before the correction is signed, the matching tip still settles (and scores)
+    early = idx.jobs(T + 5)[0]
+    assert early["status"] == "settled+attested" and early["tip"]["cid"] == rcp["cid"]
+    assert reputation.compute(idx.msgs.values(), T + 5).get(b.did, reputation.Rep(b.did)).score > 0
+    job = idx.jobs(T + 10)[0]
+    # like reputation._receipt_tips then _linked_to_offer: the board kept the earlier matching receipt as
+    # tip ("settled+attested") after dropping the inflated correction on amount, while reputation walked
+    # the full chain, took the correction as tip, and refused it
+    assert job["receipts"] == [] and job["tip"] is None and job["status"] == "claimed"
+    assert reputation.compute(idx.msgs.values(), T + 10).get(b.did, reputation.Rep(b.did)).score == 0
