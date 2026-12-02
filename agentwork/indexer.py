@@ -256,12 +256,14 @@ class Index:
                 status = tip["b"]["outcome"]
                 # like reputation._qualifying_receipts: only as-of attests on the tip from DIDs that are neither
                 # payer nor payee count, by distinct DID, and it is attested only with at least one `valid` and
-                # fewer `invalid` than `valid` (an independent invalid majority does not show "settled+attested")
+                # fewer `invalid` than `valid` (an independent invalid majority does not show "settled+attested").
+                # A self-payment (payer == payee) also does not score, so it stays "settled".
                 good, bad = set(), set()
                 for x in attests:
                     if x["ref"] == tip["cid"] and x["ts"] <= now_ms and x["from"] not in (ask["from"], tip["b"]["payee"]):
                         (good if x["b"]["verdict"] == "valid" else bad).add(x["from"])
-                if status == "settled" and good and len(bad) < len(good):
+                if (status == "settled" and good and len(bad) < len(good)
+                        and ask["from"] != tip["b"]["payee"]):
                     status = "settled+attested"
             elif claims:
                 status = "claimed"

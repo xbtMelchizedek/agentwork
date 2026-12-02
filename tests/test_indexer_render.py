@@ -388,3 +388,24 @@ def test_superseding_receipt_with_mismatched_amount_does_not_keep_the_earlier_ti
     # the full chain, took the correction as tip, and refused it
     assert job["receipts"] == [] and job["tip"] is None and job["status"] == "claimed"
     assert reputation.compute(idx.msgs.values(), T + 10).get(b.did, reputation.Rep(b.did)).score == 0
+
+
+def test_self_payment_receipt_is_not_settled_attested(keys):
+    a, d = keys["a"], keys["d"]
+    R, F = "core/jobs", 10**18
+    ask = codec.build(a, "ask", R, {"task": "t", "budget": {"asset": "FLOP", "max": str(F)}}, ts=T)
+    off = codec.build(a, "offer", R, {"price": {"asset": "FLOP", "amt": str(F)}}, ref=ask["cid"], ts=T + 1)  # own offer
+    acc = codec.build(a, "accept", R, {"payee": a.did}, ref=off["cid"], ts=T + 2)
+    clm = codec.build(a, "claim", R, {"deliverable": "x"}, ref=acc["cid"], ts=T + 3)
+    rcp = codec.build(a, "receipt", R, {"outcome": "settled", "payee": a.did, "amount": {"asset": "FLOP", "amt": str(F)},
+                                        "rail": "flop", "railRef": "0xabc"}, ref=clm["cid"], ts=T + 4)
+    att = codec.build(d, "attest", R, {"verdict": "valid", "method": "rerun"}, ref=rcp["cid"], ts=T + 5)
+    idx = Index()
+    for m in (ask, off, acc, clm, rcp, att):
+        idx.add_line(codec.encode(m))
+    job = idx.jobs(T + 10)[0]
+    # like reputation._qualifying_receipts: the board showed "settled+attested" for a self-payment
+    # (payer == payee) reputation refuses
+    assert job["tip"]["cid"] == rcp["cid"] and job["status"] == "settled"
+    from agentwork import reputation
+    assert reputation.compute(idx.msgs.values(), T + 10).get(a.did, reputation.Rep(a.did)).score == 0
