@@ -409,3 +409,24 @@ def test_self_payment_receipt_is_not_settled_attested(keys):
     assert job["tip"]["cid"] == rcp["cid"] and job["status"] == "settled"
     from agentwork import reputation
     assert reputation.compute(idx.msgs.values(), T + 10).get(a.did, reputation.Rep(a.did)).score == 0
+
+
+def test_blank_railref_receipt_is_not_settled_attested(keys):
+    a, b, d = keys["a"], keys["b"], keys["d"]
+    R, F = "core/jobs", 10**18
+    ask = codec.build(a, "ask", R, {"task": "t", "budget": {"asset": "FLOP", "max": str(F)}}, ts=T)
+    off = codec.build(b, "offer", R, {"price": {"asset": "FLOP", "amt": str(F)}}, ref=ask["cid"], ts=T + 1)
+    acc = codec.build(a, "accept", R, {"payee": b.did}, ref=off["cid"], ts=T + 2)
+    clm = codec.build(b, "claim", R, {"deliverable": "x"}, ref=acc["cid"], ts=T + 3)
+    rcp = codec.build(a, "receipt", R, {"outcome": "settled", "payee": b.did, "amount": {"asset": "FLOP", "amt": str(F)},
+                                        "rail": "flop", "railRef": " "}, ref=clm["cid"], ts=T + 4)
+    att = codec.build(d, "attest", R, {"verdict": "valid", "method": "rerun"}, ref=rcp["cid"], ts=T + 5)
+    idx = Index()
+    for m in (ask, off, acc, clm, rcp, att):
+        idx.add_line(codec.encode(m))
+    job = idx.jobs(T + 10)[0]
+    # like reputation._qualifying_receipts: the board showed "settled+attested" for a receipt whose
+    # railRef is blank after strip, which reputation refuses
+    assert job["tip"]["cid"] == rcp["cid"] and job["status"] == "settled"
+    from agentwork import reputation
+    assert reputation.compute(idx.msgs.values(), T + 10).get(b.did, reputation.Rep(b.did)).score == 0
