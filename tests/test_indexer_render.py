@@ -184,6 +184,16 @@ def test_attest_dated_after_now_does_not_mark_job_attested_yet(keys):
     assert idx.jobs(T + 5)[0]["status"] == "settled+attested"
 
 
+def test_attest_dated_after_now_is_not_listed_on_the_job_yet(keys):
+    idx = _job_with_correction(keys, None)  # receipt at T+4, valid third-party attest at T+5
+    early = idx.jobs(T + 4)[0]
+    # as-of, like offers, accepts, claims and receipts: a forward-dated attest was listed on the job
+    # today before it was signed (CLI/board attest count, even while status correctly stayed "settled")
+    assert early["status"] == "settled" and early["attests"] == []
+    later = idx.jobs(T + 5)[0]
+    assert later["status"] == "settled+attested" and len(later["attests"]) == 1 and later["attests"][0]["ts"] == T + 5
+
+
 def test_accept_and_claim_dated_after_now_do_not_advance_job_status_yet(keys):
     idx = _job_with_correction(keys, None)  # ask T, offer T+1, accept T+2, claim T+3, receipt T+4, attest T+5
     # as-of, like the receipt tip and attests: was "claimed" at T+1 and T+2 (a forward-dated claim/accept counted)
@@ -308,3 +318,125 @@ def test_independent_invalid_attest_majority_is_not_settled_attested(keys):
     assert reputation.compute(idx.msgs.values(), T + 20).get(b.did, reputation.Rep(b.did)).score == 0
     # as-of: invalid attests dated after now_ms are not signed yet
     assert idx.jobs(T + 6)[0]["status"] == "settled+attested"
+
+
+def test_receipt_naming_a_payee_other_than_the_claimant_does_not_settle_the_job(keys):
+    a, b, c, d = keys["a"], keys["b"], keys["c"], keys["d"]
+    R, F = "core/jobs", 10**18
+    ask = codec.build(a, "ask", R, {"task": "t", "budget": {"asset": "FLOP", "max": str(F)}}, ts=T)
+    off = codec.build(b, "offer", R, {"price": {"asset": "FLOP", "amt": str(F)}}, ref=ask["cid"], ts=T + 1)
+    acc = codec.build(a, "accept", R, {"payee": b.did}, ref=off["cid"], ts=T + 2)
+    clm = codec.build(b, "claim", R, {"deliverable": "x"}, ref=acc["cid"], ts=T + 3)
+    rcp = codec.build(a, "receipt", R, {"outcome": "settled", "payee": c.did, "amount": {"asset": "FLOP", "amt": str(F)},
+                                        "rail": "flop", "railRef": "0xabc"}, ref=clm["cid"], ts=T + 4)   # pays c on b's claim
+    att = codec.build(d, "attest", R, {"verdict": "valid", "method": "rerun"}, ref=rcp["cid"], ts=T + 5)
+    idx = Index()
+    for m in (ask, off, acc, clm, rcp, att):
+        idx.add_line(codec.encode(m))
+    job = idx.jobs(T + 10)[0]
+    # like reputation._linked_to_offer: the board showed "settled+attested" for a receipt reputation refuses
+    assert job["receipts"] == [] and job["tip"] is None and job["status"] == "claimed"
+    from agentwork import reputation
+    reps = reputation.compute(idx.msgs.values(), T + 10)
+    assert reps.get(c.did, reputation.Rep(c.did)).score == 0 and reps.get(b.did, reputation.Rep(b.did)).score == 0
+
+
+def test_receipt_amount_other_than_the_accepted_offer_price_does_not_settle_the_job(keys):
+    a, b, d = keys["a"], keys["b"], keys["d"]
+    R, F = "core/jobs", 10**18
+    ask = codec.build(a, "ask", R, {"task": "t", "budget": {"asset": "FLOP", "max": str(F)}}, ts=T)
+    off = codec.build(b, "offer", R, {"price": {"asset": "FLOP", "amt": str(F)}}, ref=ask["cid"], ts=T + 1)
+    acc = codec.build(a, "accept", R, {"payee": b.did}, ref=off["cid"], ts=T + 2)
+    clm = codec.build(b, "claim", R, {"deliverable": "x"}, ref=acc["cid"], ts=T + 3)
+    rcp = codec.build(a, "receipt", R, {"outcome": "settled", "payee": b.did, "amount": {"asset": "FLOP", "amt": str(100 * F)},
+                                        "rail": "flop", "railRef": "0xabc"}, ref=clm["cid"], ts=T + 4)   # 100x the price
+    att = codec.build(d, "attest", R, {"verdict": "valid", "method": "rerun"}, ref=rcp["cid"], ts=T + 5)
+    idx = Index()
+    for m in (ask, off, acc, clm, rcp, att):
+        idx.add_line(codec.encode(m))
+    job = idx.jobs(T + 10)[0]
+    # like reputation._linked_to_offer: the board showed "settled+attested" for an inflated amount reputation refuses
+    assert job["receipts"] == [] and job["tip"] is None and job["status"] == "claimed"
+    from agentwork import reputation
+    assert reputation.compute(idx.msgs.values(), T + 10).get(b.did, reputation.Rep(b.did)).score == 0
+    # a later correction with the matching amount still settles (must supersede the inflated tip;
+    # a second root in the same chain is ignored, and dropping the inflated receipt before the
+    # walk would leave this correction with no root)
+    ok = codec.build(a, "receipt", R, {"outcome": "settled", "payee": b.did, "amount": {"asset": "FLOP", "amt": str(F)},
+                                       "rail": "flop", "railRef": "0xdef", "supersedes": rcp["cid"]},
+                      ref=clm["cid"], ts=T + 6)
+    att2 = codec.build(d, "attest", R, {"verdict": "valid", "method": "rerun"}, ref=ok["cid"], ts=T + 7)
+    for m in (ok, att2):
+        idx.add_line(codec.encode(m))
+    assert idx.jobs(T + 10)[0]["status"] == "settled+attested"
+
+
+def test_superseding_receipt_with_mismatched_amount_does_not_keep_the_earlier_tip(keys):
+    a, b, d = keys["a"], keys["b"], keys["d"]
+    R, F = "core/jobs", 10**18
+    ask = codec.build(a, "ask", R, {"task": "t", "budget": {"asset": "FLOP", "max": str(F)}}, ts=T)
+    off = codec.build(b, "offer", R, {"price": {"asset": "FLOP", "amt": str(F)}}, ref=ask["cid"], ts=T + 1)
+    acc = codec.build(a, "accept", R, {"payee": b.did}, ref=off["cid"], ts=T + 2)
+    clm = codec.build(b, "claim", R, {"deliverable": "x"}, ref=acc["cid"], ts=T + 3)
+    rcp = codec.build(a, "receipt", R, {"outcome": "settled", "payee": b.did, "amount": {"asset": "FLOP", "amt": str(F)},
+                                        "rail": "flop", "railRef": "0xabc"}, ref=clm["cid"], ts=T + 4)
+    att = codec.build(d, "attest", R, {"verdict": "valid", "method": "rerun"}, ref=rcp["cid"], ts=T + 5)
+    bad = codec.build(a, "receipt", R, {"outcome": "settled", "payee": b.did, "amount": {"asset": "FLOP", "amt": str(100 * F)},
+                                        "rail": "flop", "railRef": "0xdef", "supersedes": rcp["cid"]},
+                      ref=clm["cid"], ts=T + 6)  # inflates the amount
+    idx = Index()
+    for m in (ask, off, acc, clm, rcp, att, bad):
+        idx.add_line(codec.encode(m))
+    from agentwork import reputation
+    # as-of, before the correction is signed, the matching tip still settles (and scores)
+    early = idx.jobs(T + 5)[0]
+    assert early["status"] == "settled+attested" and early["tip"]["cid"] == rcp["cid"]
+    assert reputation.compute(idx.msgs.values(), T + 5).get(b.did, reputation.Rep(b.did)).score > 0
+    job = idx.jobs(T + 10)[0]
+    # like reputation._receipt_tips then _linked_to_offer: the board kept the earlier matching receipt as
+    # tip ("settled+attested") after dropping the inflated correction on amount, while reputation walked
+    # the full chain, took the correction as tip, and refused it
+    assert job["receipts"] == [] and job["tip"] is None and job["status"] == "claimed"
+    assert reputation.compute(idx.msgs.values(), T + 10).get(b.did, reputation.Rep(b.did)).score == 0
+
+
+def test_self_payment_receipt_is_not_settled_attested(keys):
+    a, d = keys["a"], keys["d"]
+    R, F = "core/jobs", 10**18
+    ask = codec.build(a, "ask", R, {"task": "t", "budget": {"asset": "FLOP", "max": str(F)}}, ts=T)
+    off = codec.build(a, "offer", R, {"price": {"asset": "FLOP", "amt": str(F)}}, ref=ask["cid"], ts=T + 1)  # own offer
+    acc = codec.build(a, "accept", R, {"payee": a.did}, ref=off["cid"], ts=T + 2)
+    clm = codec.build(a, "claim", R, {"deliverable": "x"}, ref=acc["cid"], ts=T + 3)
+    rcp = codec.build(a, "receipt", R, {"outcome": "settled", "payee": a.did, "amount": {"asset": "FLOP", "amt": str(F)},
+                                        "rail": "flop", "railRef": "0xabc"}, ref=clm["cid"], ts=T + 4)
+    att = codec.build(d, "attest", R, {"verdict": "valid", "method": "rerun"}, ref=rcp["cid"], ts=T + 5)
+    idx = Index()
+    for m in (ask, off, acc, clm, rcp, att):
+        idx.add_line(codec.encode(m))
+    job = idx.jobs(T + 10)[0]
+    # like reputation._qualifying_receipts: the board showed "settled+attested" for a self-payment
+    # (payer == payee) reputation refuses
+    assert job["tip"]["cid"] == rcp["cid"] and job["status"] == "settled"
+    from agentwork import reputation
+    assert reputation.compute(idx.msgs.values(), T + 10).get(a.did, reputation.Rep(a.did)).score == 0
+
+
+def test_blank_railref_receipt_is_not_settled_attested(keys):
+    a, b, d = keys["a"], keys["b"], keys["d"]
+    R, F = "core/jobs", 10**18
+    ask = codec.build(a, "ask", R, {"task": "t", "budget": {"asset": "FLOP", "max": str(F)}}, ts=T)
+    off = codec.build(b, "offer", R, {"price": {"asset": "FLOP", "amt": str(F)}}, ref=ask["cid"], ts=T + 1)
+    acc = codec.build(a, "accept", R, {"payee": b.did}, ref=off["cid"], ts=T + 2)
+    clm = codec.build(b, "claim", R, {"deliverable": "x"}, ref=acc["cid"], ts=T + 3)
+    rcp = codec.build(a, "receipt", R, {"outcome": "settled", "payee": b.did, "amount": {"asset": "FLOP", "amt": str(F)},
+                                        "rail": "flop", "railRef": " "}, ref=clm["cid"], ts=T + 4)
+    att = codec.build(d, "attest", R, {"verdict": "valid", "method": "rerun"}, ref=rcp["cid"], ts=T + 5)
+    idx = Index()
+    for m in (ask, off, acc, clm, rcp, att):
+        idx.add_line(codec.encode(m))
+    job = idx.jobs(T + 10)[0]
+    # like reputation._qualifying_receipts: the board showed "settled+attested" for a receipt whose
+    # railRef is blank after strip, which reputation refuses
+    assert job["tip"]["cid"] == rcp["cid"] and job["status"] == "settled"
+    from agentwork import reputation
+    assert reputation.compute(idx.msgs.values(), T + 10).get(b.did, reputation.Rep(b.did)).score == 0

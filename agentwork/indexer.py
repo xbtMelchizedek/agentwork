@@ -231,22 +231,41 @@ class Index:
                        and a["ts"] <= now_ms]
             claims = [c for a in accepts for c in kids[a["cid"]]
                       if c["t"] == "claim" and c["from"] == a["b"]["payee"] and c["ts"] <= now_ms]
-            receipts = [r for c in claims for r in kids[c["cid"]] if r["t"] == "receipt" and r["from"] == ask["from"]]
-            # same chain rule as reputation: only the tip of each `supersedes` chain is current
-            tips = sorted(reputation.receipt_tips({r["cid"]: r for r in receipts}, now_ms).values(),
-                          key=lambda r: (r["ts"], r["cid"]))
+            # like reputation._linked_to_offer: a receipt counts only when it names the claimant as payee; a
+            # receipt paying a third party on the claimant's claim is not a settlement of this job
+            offer_of = {a["cid"]: o for o in offers for a in kids[o["cid"]] if a in accepts}
+            price_of = {c["cid"]: offer_of[c["ref"]]["b"]["price"] for c in claims}
+            # as-of, like reputation._receipt_tips: a receipt dated after now_ms is not signed yet, so it is
+            # neither listed nor able to be the tip
+            linked = [r for c in claims for r in kids[c["cid"]]
+                      if r["t"] == "receipt" and r["from"] == ask["from"] and r["b"]["payee"] == c["from"]
+                      and r["ts"] <= now_ms]
+            # same chain rule as reputation: only the tip of each `supersedes` chain is current, and like
+            # _linked_to_offer that tip counts only when its amount (asset and base units) equals the
+            # accepted offer's price. Filtering by amount *before* the walk dropped an inflated correction
+            # and left the earlier matching receipt as tip ("settled+attested") while reputation refused it
+            tips = [t for t in sorted(reputation.receipt_tips({r["cid"]: r for r in linked}, now_ms).values(),
+                                      key=lambda r: (r["ts"], r["cid"]))
+                    if t["b"]["amount"]["asset"] == price_of[t["ref"]]["asset"]
+                    and int(t["b"]["amount"]["amt"]) == int(price_of[t["ref"]]["amt"])]
+            ok_keys = {(t["from"], t.get("ref"), t["b"]["payee"]) for t in tips}
+            receipts = [r for r in linked if (r["from"], r.get("ref"), r["b"]["payee"]) in ok_keys]
             tip = tips[-1] if tips else None
-            attests = [x for r in receipts for x in kids[r["cid"]] if x["t"] == "attest"]
+            # as-of, like offers, accepts, claims and receipts: an attest dated after now_ms is not signed
+            # yet, so it is not listed on the job (CLI/board attest count) today before it was signed
+            attests = [x for r in receipts for x in kids[r["cid"]] if x["t"] == "attest" and x["ts"] <= now_ms]
             if tip is not None:
                 status = tip["b"]["outcome"]
                 # like reputation._qualifying_receipts: only as-of attests on the tip from DIDs that are neither
                 # payer nor payee count, by distinct DID, and it is attested only with at least one `valid` and
-                # fewer `invalid` than `valid` (an independent invalid majority does not show "settled+attested")
+                # fewer `invalid` than `valid` (an independent invalid majority does not show "settled+attested").
+                # A self-payment (payer == payee) or a blank railRef also does not score, so it stays "settled".
                 good, bad = set(), set()
                 for x in attests:
                     if x["ref"] == tip["cid"] and x["ts"] <= now_ms and x["from"] not in (ask["from"], tip["b"]["payee"]):
                         (good if x["b"]["verdict"] == "valid" else bad).add(x["from"])
-                if status == "settled" and good and len(bad) < len(good):
+                if (status == "settled" and good and len(bad) < len(good)
+                        and ask["from"] != tip["b"]["payee"] and tip["b"]["railRef"].strip()):
                     status = "settled+attested"
             elif claims:
                 status = "claimed"
