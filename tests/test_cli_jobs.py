@@ -252,7 +252,9 @@ def test_jobs_max_age_is_relative_to_now_in_ms():
 
 
 def test_jobs_max_age_rejects_bad():
-    for bad in ("0h", "6", "h", "-1d", "1.5h", "6w"):
+    # ASCII digits only: "٣d"/"１d" used to parse as 3d/1d (digit class + int()), and a
+    # 5000-digit count used to traceback past int()'s digit limit (exit 1)
+    for bad in ("0h", "6", "h", "-1d", "1.5h", "6w", "٣d", "１d", "٣0d", "1" * 5000 + "d"):
         r = subprocess.run([sys.executable, "-m", "agentwork", "jobs", "--src", "examples/demo_room.json", "--max-age", bad],
                            cwd=ROOT, capture_output=True, text=True)
         assert r.returncode == 2 and "Traceback" not in r.stderr and "--max-age" in r.stderr
@@ -282,7 +284,9 @@ def test_jobs_min_age_keeps_stale_asks():
 
 
 def test_jobs_min_age_rejects_bad():
-    for bad in ("0h", "6", "h", "-1d", "1.5h", "6w"):
+    # ASCII digits only: "٣d"/"１d" used to parse as 3d/1d (digit class + int()), and a
+    # 5000-digit count used to traceback past int()'s digit limit (exit 1)
+    for bad in ("0h", "6", "h", "-1d", "1.5h", "6w", "٣d", "１d", "٣0d", "1" * 5000 + "d"):
         r = subprocess.run([sys.executable, "-m", "agentwork", "jobs", "--src", "examples/demo_room.json", "--min-age", bad],
                            capture_output=True, text=True)
         assert r.returncode == 2 and "Traceback" not in r.stderr and "--min-age" in r.stderr

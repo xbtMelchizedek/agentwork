@@ -166,6 +166,18 @@ def _did_filter(raw):
     return did
 
 
+def _age_span_ms(raw, flag: str) -> int:
+    """Parse 90s/30m/6h/2d as milliseconds.
+
+    ASCII digits only: Unicode Nd like '٣d' used to match the digit class and int()
+    silently read them as 3, and a 5000-digit count tracebacked past int()'s limit.
+    """
+    m = re.fullmatch(r"\s*([0-9]{1,16})\s*([smhd])\s*", str(raw))
+    if not m or int(m.group(1)) == 0:
+        raise CliError(f"{flag} must look like 90s, 30m, 6h or 2d, got {str(raw)[:40]!r}")
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)] * 1000
+
+
 def cmd_jobs(a):
     did = _did_filter(a.did)
     if a.status == []:  # bare --status (e.g. an unset "$STATUS") must not mean "every status"
@@ -233,18 +245,10 @@ def cmd_jobs(a):
             raise CliError(f"--until must be a unix time 0 or more, got {a.until}")
         rows = [r for r in rows if isinstance(r.get("ts"), int) and r["ts"] <= a.until]
     if a.max_age is not None:
-        m = re.fullmatch(r"\s*(\d+)\s*([smhd])\s*", str(a.max_age))
-        if not m or int(m.group(1)) == 0:
-            raise CliError(f"--max-age must look like 90s, 30m, 6h or 2d, got {str(a.max_age)[:40]!r}")
-        span_ms = int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)] * 1000
-        cutoff = _now(a) - span_ms
+        cutoff = _now(a) - _age_span_ms(a.max_age, "--max-age")
         rows = [r for r in rows if isinstance(r.get("ts"), int) and r["ts"] >= cutoff]
     if a.min_age is not None:
-        m = re.fullmatch(r"\s*(\d+)\s*([smhd])\s*", str(a.min_age))
-        if not m or int(m.group(1)) == 0:
-            raise CliError(f"--min-age must look like 90s, 30m, 6h or 2d, got {str(a.min_age)[:40]!r}")
-        span_ms = int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)] * 1000
-        cutoff = _now(a) - span_ms
+        cutoff = _now(a) - _age_span_ms(a.min_age, "--min-age")
         rows = [r for r in rows if isinstance(r.get("ts"), int) and r["ts"] <= cutoff]
     if a.newest is not None:
         if a.newest < 1:
