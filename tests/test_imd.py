@@ -259,3 +259,58 @@ def test_observe_job_drops_bad_chain_id(val):
     rec = imd.observe_job(job, None, records)
     assert rec["reviews"] and all(r["chainId"] is None for r in rec["reviews"])
     assert rec["workRecords"] and all(w["chainId"] is None for w in rec["workRecords"])
+
+
+@pytest.mark.parametrize("iso", ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"])
+def test_observe_job_drops_timestamp_that_overflows_utc(iso, tmp_path, capsys):
+    # before: fromisoformat parsed these, then astimezone(utc) left datetime's 1..9999 year range and
+    # raised OverflowError (not ValueError, not ImdError) out of observe_job; `agentwork imd observe`
+    # crashed with a traceback instead of dropping the bad field like any other unparseable timestamp
+    job = load("job_website.json")
+    job["createdAt"] = job["updatedAt"] = iso
+    rec = imd.observe_job(job)
+    assert rec["ts"] is None and rec["updated"] is None and rec["accepted"] == 2
+    p = tmp_path / "job.json"
+    p.write_text(json.dumps(job))
+    cli(["imd", "observe", "--src", str(p)])
+    assert "unknown time" in capsys.readouterr().out
+
+
+def test_observe_job_keeps_valid_timestamp_with_offset():
+    job = load("job_website.json")
+    job["createdAt"] = "2026-12-01T09:00:00-05:00"
+    assert imd.observe_job(job)["ts"] == imd.observe_job({**job, "createdAt": "2026-12-01T14:00:00Z"})["ts"] == 1796133600000
+
+
+# parse_binding_statement reads untrusted pasted text: every refusal must be ImdError, not a
+# KeyError (missing line), bare int() ValueError (bad issuedAt) or AttributeError (non-str).
+@pytest.mark.parametrize("mangle", [
+    lambda t: t.replace("\nnonce: " + "0" * 16, ""),            # missing line -> KeyError before
+    lambda t: t.replace("\ndid: ", "\nDID: "),                   # renamed key -> KeyError before
+    lambda t: t.replace(f"issuedAt: {NOW}", "issuedAt: soon"),   # ValueError from int() before
+    lambda t: t.replace(f"issuedAt: {NOW}", "issuedAt: " + "9" * 5000),  # int() digit limit before
+    lambda t: 5,                                                 # AttributeError before
+])
+def test_parse_binding_statement_refusals_are_imderror(mangle):
+    t = imd.binding_statement(**_binding_kwargs())
+    with pytest.raises(imd.ImdError):
+        imd.parse_binding_statement(mangle(t))
+
+
+@pytest.mark.parametrize("val", [-1, True, 1.9, "1", 2**53])
+def test_binding_statement_refuses_non_unix_ms_issued_at(val):
+    # before: int() coerced, so "issuedAt: -1" / "issuedAt: 1" was emitted for signing and parsed back as valid
+    with pytest.raises(imd.ImdError):
+        imd.binding_statement(**_binding_kwargs(issued_at_ms=val))
+
+
+def test_parse_binding_statement_refuses_negative_issued_at():
+    t = imd.binding_statement(**_binding_kwargs()).replace(f"issuedAt: {NOW}", "issuedAt: -1")
+    with pytest.raises(imd.ImdError):
+        imd.parse_binding_statement(t)
+
+
+def test_binding_statement_issued_at_edges_round_trip():
+    for ms in (0, 2**53 - 1):
+        out = imd.parse_binding_statement(imd.binding_statement(**_binding_kwargs(issued_at_ms=ms)))
+        assert out["issuedAt"] == str(ms)

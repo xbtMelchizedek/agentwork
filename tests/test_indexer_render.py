@@ -308,3 +308,30 @@ def test_independent_invalid_attest_majority_is_not_settled_attested(keys):
     assert reputation.compute(idx.msgs.values(), T + 20).get(b.did, reputation.Rep(b.did)).score == 0
     # as-of: invalid attests dated after now_ms are not signed yet
     assert idx.jobs(T + 6)[0]["status"] == "settled+attested"
+
+
+BAD_BRACKET_LINKS = ["see http://[abc", "http://[::1]x/", "https://a]b", "www.[x", "wss://[ ok"]
+
+
+@pytest.mark.parametrize("text", BAD_BRACKET_LINKS)
+def test_sanitize_malformed_bracket_link_is_defanged_not_raised(text):
+    out = safe.sanitize(text)
+    assert "[link:?]" in out and "://" not in out
+
+
+def test_sanitize_well_formed_ipv6_link_keeps_host():
+    assert safe.sanitize("go http://[::1]:8080/x now") == "go [link:::1] now"
+
+
+def test_invalid_agb1_line_with_malformed_link_is_rejected_not_raised(tmp_path):
+    ix = Index()
+    assert ix.add_line("agb1 garbage see http://[x") is None
+    assert ix.stats["invalid"] == 1 and len(ix.rejects) == 1
+    assert "[link:?]" in ix.rejects[0][1]
+    # a room dump with one such message still indexes the rest
+    p = tmp_path / "room.json"
+    p.write_text(json.dumps({"room": "builders", "messages": [
+        {"text": "agb1 junk http://[x"}, {"text": "hello"}]}))
+    ix2 = Index()
+    ix2.add_file(p)
+    assert ix2.stats["records"] == 2 and ix2.stats["invalid"] == 1 and ix2.stats["chatter"] == 1

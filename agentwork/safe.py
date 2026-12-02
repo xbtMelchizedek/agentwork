@@ -78,8 +78,13 @@ def redact_secrets(text: str) -> str:
 def defang_links(text: str) -> str:
     def host_of(m: re.Match) -> str:
         raw = m.group(0)
-        u = urllib.parse.urlparse(raw if "://" in raw else "https://" + raw)
-        return f"[link:{(u.hostname or '?').replace('.', '[.]')}]"
+        # urlparse raises ValueError on a malformed bracket host ("http://[x"); untrusted
+        # text must never crash sanitize(), so an unparseable host is shown as "?"
+        try:
+            host = urllib.parse.urlparse(raw if "://" in raw else "https://" + raw).hostname
+        except ValueError:
+            host = None
+        return f"[link:{(host or '?').replace('.', '[.]')}]"
     t = _URL_RE.sub(host_of, text)
     return _BARE_DOMAIN_RE.sub(lambda m: "[link:" + m.group(0).split("/")[0].replace(".", "[.]") + "]", t)
 

@@ -79,7 +79,7 @@ def _ms(iso) -> int | None:
         return None
     try:
         return int(datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(timezone.utc).timestamp() * 1000)
-    except ValueError:
+    except (ValueError, OverflowError):  # "0001-01-01T00:00:00+14:00" parses, then overflows converting to UTC
         return None
 
 
@@ -290,16 +290,27 @@ def binding_statement(*, token_id: str, agent_id: str, wallet: str, did: str, is
         raise ImdError("did must be an Ed25519 did:key")
     if not re.fullmatch(r"[0-9a-f]{16,64}", nonce or ""):
         raise ImdError("nonce must be 16-64 lowercase hex")
+    if type(issued_at_ms) is not int or not 0 <= issued_at_ms <= codec.MAX_SAFE_INT:
+        # int() used to coerce, so -1 or True was emitted for signing; a float like 1.9 was silently truncated
+        raise ImdError("issued_at_ms must be unix ms, an int 0..2^53-1")
     fields = [("format", FORMAT_BINDING), ("chainId", str(CHAIN_ID)), ("collection", SEAT_COLLECTION),
               ("tokenId", token_id), ("agentId", agent_id), ("identityRegistry", ERC8004_IDENTITY),
-              ("wallet", wallet.lower()), ("did", did), ("issuedAt", str(int(issued_at_ms))), ("nonce", nonce)]
+              ("wallet", wallet.lower()), ("did", did), ("issuedAt", str(issued_at_ms)), ("nonce", nonce)]
     head = ("I hold this identity.md seat and link it to the did:key below for agentwork receipts. "
             "This moves no funds and grants no spending rights.")
     return head + "\n" + "\n".join(f"{k}: {v}" for k, v in fields)
 
 
+_BINDING_KEYS = frozenset({"format", "chainId", "collection", "tokenId", "agentId", "identityRegistry",
+                           "wallet", "did", "issuedAt", "nonce"})
+
+
 def parse_binding_statement(text: str) -> dict:
-    lines = (text or "").split("\n")
+    # Untrusted text: every refusal is ImdError (a missing line used to leak KeyError, a bad
+    # issuedAt a bare int() ValueError, a non-str an AttributeError).
+    if not isinstance(text, str):
+        raise ImdError("binding statement must be text")
+    lines = text.split("\n")
     out = {}
     for ln in lines[1:]:
         k, sep, v = ln.partition(": ")
@@ -308,6 +319,10 @@ def parse_binding_statement(text: str) -> dict:
         out[k] = v
     if out.get("format") != FORMAT_BINDING:
         raise ImdError("not an agentwork IMD binding statement")
+    if set(out) != _BINDING_KEYS:
+        raise ImdError("malformed binding statement")
+    if not _s(out["issuedAt"], _DEC):
+        raise ImdError("binding statement issuedAt must be unix ms")
     # round-trip: only the exact canonical text is accepted
     again = binding_statement(token_id=out["tokenId"], agent_id=out["agentId"], wallet=out["wallet"], did=out["did"],
                               issued_at_ms=int(out["issuedAt"]), nonce=out["nonce"])
