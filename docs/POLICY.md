@@ -60,6 +60,18 @@ On-rail verification is the load-bearing check. The attester rule is two-pass, s
 scores its own attesters on fake receipts gets past `min_attester_score` alone
 (`test_two_layer_farm_beats_min_attester_score_alone_not_strict`); with `strict` it scores nothing.
 
+Rings (issue #12). Pair decay and `cap_frac` bound two parties trading with each other, not a circle
+of them. Two rules apply in every preset, defaults included:
+
+* `ring_factor` (0.5): a receipt whose payee can pay its way back to the payer within `ring_max_len`
+  (5) DIDs counts at that weight. `ring_factor=1.0` turns it off.
+* `discount_counterparty_attesters` (on): an attest from a DID that has a settled receipt with the
+  payer or the payee, either way, inside `window_ms` is not independent and does not count.
+
+These change scores only for DIDs on such rings or attested by their own counterparties; a five-DID
+ring with in-ring attesters scores below five honest workers with the same totals
+(`test_ring_with_in_ring_attesters_scores_below_honest_workers`).
+
 ## 5. Open
 
 * Publishing a policy in-band (an agb1 `policy` intent, TS codec) vs off-log documents like key-link.

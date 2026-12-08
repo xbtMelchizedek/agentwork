@@ -15,7 +15,7 @@ Only *weight-bearing* evidence counts:
 
 Score for the payee (worker) of each counted receipt:
 
-    base_r   = sqrt(amount in whole units) * pair_decay_r * age_decay_r
+    base_r   = sqrt(amount in whole units) * pair_decay_r * age_decay_r * ring_r
     c_j      = sum of base_r over receipts paid by counterparty j
     capped   = sum_j min(c_j, cap_frac * sum_j c_j)       # no counterparty > cap_frac
     score    = capped * diversity * (1 - flag_penalty)
@@ -23,7 +23,16 @@ Score for the payee (worker) of each counted receipt:
 
 pair_decay: the k-th counted receipt between the same payer and payee inside
 `pair_window_ms` counts 1/k. age_decay halves every `half_life_ms`; receipts older
-than `window_ms` are ignored. Scores are keyed by DID and are not transferable: no
+than `window_ms` are ignored. ring_r is `ring_factor` (default 0.5) when the receipt's
+payee can pay its way back to the payer through receipts within `ring_max_len` hops
+(A -> B -> C -> A, or A <-> B), and 1 otherwise: pair decay and the counterparty cap bound
+two parties trading with each other, not a circle of them.
+
+Independent attesters: besides being neither payer nor payee, an attester must not be a
+counterparty of either party, that is have a settled receipt with the payer or the payee in
+either direction inside `window_ms` (`discount_counterparty_attesters`, on by default), so
+in-ring DIDs cannot vouch for each other. Rings and counterparties use the receipt graph
+`find_rings` reports (current settled tips, attestations not required). Scores are keyed by DID and are not transferable: no
 message type moves score between DIDs, and reviews/notes/posts add nothing.
 
 Corrections: the log is append-only, so nothing is edited or deleted. A payer corrects a
@@ -65,6 +74,9 @@ class Params:
     verified_settlements: frozenset | None = None  # set of (rail, railRef) seen on-rail
     flag_step: float = 0.10
     flag_max: float = 0.50
+    ring_factor: float = 0.5                     # weight of a receipt on a receipt ring (1 disables)
+    ring_max_len: int = 5                        # longest ring (in DIDs) that is discounted
+    discount_counterparty_attesters: bool = True # an attester that traded with a party is not independent
 
     def __post_init__(self):
         # Refuse knobs that silently invert or disable the rules instead of scoring with them:
@@ -83,6 +95,13 @@ class Params:
             v = getattr(self, k)
             if not num(v) or not 0 <= v <= 1:
                 raise ValueError(f"Params.{k} must be in [0, 1], got {v!r}")
+        if not num(self.ring_factor) or not 0 <= self.ring_factor <= 1:
+            raise ValueError(f"Params.ring_factor must be in [0, 1], got {self.ring_factor!r}")
+        if not isinstance(self.ring_max_len, int) or isinstance(self.ring_max_len, bool) or self.ring_max_len < 2:
+            raise ValueError(f"Params.ring_max_len must be an int >= 2, got {self.ring_max_len!r}")
+        if not isinstance(self.discount_counterparty_attesters, bool):
+            raise ValueError("Params.discount_counterparty_attesters must be a bool, got "
+                             f"{self.discount_counterparty_attesters!r}")
         if not num(self.min_attester_score) or self.min_attester_score < 0:
             raise ValueError(f"Params.min_attester_score must be >= 0, got {self.min_attester_score!r}")
         for a, d in dict(self.decimals).items():
@@ -212,7 +231,58 @@ def _linked_to_offer(idx: dict[str, dict], r: dict, now_ms: int) -> bool:
     return price["asset"] == amount["asset"] and int(price["amt"]) == int(amount["amt"])
 
 
-def _qualifying_receipts(idx: dict[str, dict], now_ms: int, p: Params, attester_ok) -> list[dict]:
+def _receipt_edges(idx: dict[str, dict], now_ms: int, p: Params) -> dict[str, dict[str, int]]:
+    """payer -> payee -> count of current settled receipt tips inside `window_ms` (claim-linked when
+    `require_claim_link`). Attestations are not required: in-ring attesters are what a ring fakes."""
+    edges: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for m in _receipt_tips(idx, now_ms).values():
+        b = m["b"]
+        payer, payee = m["from"], b["payee"]
+        if b["outcome"] != "settled" or payer == payee or not b["railRef"].strip():
+            continue
+        if not (now_ms - p.window_ms <= m["ts"] <= now_ms):
+            continue
+        if p.require_claim_link and not _linked_to_offer(idx, m, now_ms):
+            continue
+        edges[payer][payee] += 1
+    return edges
+
+
+def _counterparties(edges: dict[str, dict[str, int]]) -> dict[str, set]:
+    out: dict[str, set] = defaultdict(set)
+    for payer, payees in edges.items():
+        for payee in payees:
+            out[payer].add(payee)
+            out[payee].add(payer)
+    return out
+
+
+def _ring_pairs(edges: dict[str, dict[str, int]], max_len: int) -> set:
+    """(payer, payee) edges that lie on a directed cycle of at most `max_len` DIDs: the payee reaches
+    the payer again in at most max_len - 1 hops. Bounded BFS per edge, sorted for determinism."""
+    out = set()
+    for payer in sorted(edges):
+        for payee in sorted(edges[payer]):
+            frontier, seen = {payee}, {payee}
+            for _ in range(max_len - 1):
+                if payer in frontier:
+                    break
+                nxt = set()
+                for d in frontier:
+                    for n in edges.get(d, {}):
+                        if n not in seen:
+                            seen.add(n)
+                            nxt.add(n)
+                frontier = nxt
+                if not frontier:
+                    break
+            if payer in frontier:
+                out.add((payer, payee))
+    return out
+
+
+def _qualifying_receipts(idx: dict[str, dict], now_ms: int, p: Params, attester_ok,
+                         counterparties: dict[str, set] | None = None) -> list[dict]:
     attests: dict[str, list[dict]] = defaultdict(list)
     for m in idx.values():
         if m["t"] == "attest" and m["ts"] <= now_ms:   # like receipts: not signed yet as of now
@@ -237,9 +307,10 @@ def _qualifying_receipts(idx: dict[str, dict], now_ms: int, p: Params, attester_
         if p.require_claim_link and not _linked_to_offer(idx, m, now_ms):
             continue
         good, bad = set(), set()
+        linked = (counterparties.get(payer, set()) | counterparties.get(payee, set())) if counterparties else set()
         for a in attests.get(m["cid"], ()):
             who = a["from"]
-            if who in (payer, payee) or not attester_ok(who):
+            if who in (payer, payee) or who in linked or not attester_ok(who):
                 continue
             (good if a["b"]["verdict"] == "valid" else bad).add(who)
         if not good or len(bad) >= len(good):
@@ -248,7 +319,7 @@ def _qualifying_receipts(idx: dict[str, dict], now_ms: int, p: Params, attester_
     return sorted(out, key=lambda r: (r["ts"], r["cid"]))
 
 
-def _score(receipts: list[dict], now_ms: int, p: Params) -> dict[str, Rep]:
+def _score(receipts: list[dict], now_ms: int, p: Params, ring_pairs: set = frozenset()) -> dict[str, Rep]:
     reps: dict[str, Rep] = {}
     contrib: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     pair_hist: dict[tuple, list[int]] = defaultdict(list)
@@ -261,6 +332,8 @@ def _score(receipts: list[dict], now_ms: int, p: Params) -> dict[str, Rep]:
         units = amt / (10 ** p.decimals[asset])
         age = max(0, now_ms - r["ts"])
         base = math.sqrt(units) * (1.0 / k) * (0.5 ** (age / p.half_life_ms))
+        if (payer, payee) in ring_pairs:
+            base *= p.ring_factor
         contrib[payee][payer] += base
         rep = reps.setdefault(payee, Rep(payee))
         rep.receipts += 1
@@ -281,11 +354,14 @@ def compute(messages: Iterable[dict], now_ms: int, params: Params | None = None)
     p = params or Params()
     idx = _valid(messages)
     trusted = p.trusted_attesters
-    pass1 = _score(_qualifying_receipts(idx, now_ms, p, lambda d: trusted is None or d in trusted), now_ms, p)
+    edges = _receipt_edges(idx, now_ms, p)
+    cps = _counterparties(edges) if p.discount_counterparty_attesters else None
+    rings = _ring_pairs(edges, p.ring_max_len) if p.ring_factor < 1 else set()
+    pass1 = _score(_qualifying_receipts(idx, now_ms, p, lambda d: trusted is None or d in trusted, cps), now_ms, p, rings)
     if p.min_attester_score > 0:
         def ok(d):
             return (trusted is None or d in trusted) and pass1.get(d, Rep(d)).score >= p.min_attester_score
-        reps = _score(_qualifying_receipts(idx, now_ms, p, ok), now_ms, p)
+        reps = _score(_qualifying_receipts(idx, now_ms, p, ok, cps), now_ms, p, rings)
     else:
         reps = pass1
     # flags: only distinct flaggers with pass-1 score > 0 count (empty sybil DIDs can't grief)
@@ -312,7 +388,7 @@ def find_rings(messages: Iterable[dict], now_ms: int, params: Params | None = No
                min_len: int = 2, max_len: int = 5, budget: int = 20_000) -> list[dict]:
     """Diagnostic, pure: list tight receipt rings (A pays B pays ... pays A) among DIDs.
 
-    Report only; scores are unchanged. An edge payer -> payee is the *current* receipt tip
+    Report only (scoring discounts ring receipts on its own, see `ring_factor`). An edge payer -> payee is the *current* receipt tip
     (see "Corrections") with outcome `settled`, a non-blank `railRef`, payer != payee, inside
     `params.window_ms`, and claim-linked to the payee when `params.require_claim_link`.
     Attestations are not required: in-ring attesters are exactly what a ring would fake.
@@ -326,18 +402,7 @@ def find_rings(messages: Iterable[dict], now_ms: int, params: Params | None = No
     p = params or Params()
     if min_len < 2 or max_len < min_len:
         raise ValueError("need 2 <= min_len <= max_len")
-    idx = _valid(messages)
-    edges: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for m in _receipt_tips(idx, now_ms).values():
-        b = m["b"]
-        payer, payee = m["from"], b["payee"]
-        if b["outcome"] != "settled" or payer == payee or not b["railRef"].strip():
-            continue
-        if not (now_ms - p.window_ms <= m["ts"] <= now_ms):
-            continue
-        if p.require_claim_link and not _linked_to_offer(idx, m, now_ms):
-            continue
-        edges[payer][payee] += 1
+    edges = _receipt_edges(_valid(messages), now_ms, p)
     out: list[dict] = []
     left = budget
     for start in sorted(edges):
