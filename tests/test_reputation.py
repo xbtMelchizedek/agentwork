@@ -403,3 +403,94 @@ def test_params_refuse_mistyped_sets(kw):
     # a set of strings never matched a (rail, railRef) pair, so every receipt was silently dropped
     with pytest.raises(ValueError):
         reputation.Params(**kw)
+
+
+def _ring_and_honest(rounds=3, n=5):
+    """A ring of n DIDs paying each other in a circle, each receipt attested by an in-ring DID two
+    hops away (not a direct counterparty of either party), next to n honest workers each paid by
+    its own outside payer and attested by an outside DID. Same amounts and the same per-pair repeats."""
+    w = World()
+    ring = [SigningKey.generate() for _ in range(n)]
+    workers = [SigningKey.generate() for _ in range(n)]
+    payers = [SigningKey.generate() for _ in range(n)]
+    outsider = SigningKey.generate()
+    for r in range(rounds):
+        for i in range(n):
+            ts = NOW - (100 - 10 * r - i) * 60_000   # both groups share timestamps, so age decay is equal
+            w.job(ring[i], ring[(i + 1) % n], attesters=[ring[(i + 3) % n]], rail_ref=f"ring{r}-{i}", ts=ts)
+            w.job(payers[i], workers[i], attesters=[outsider], rail_ref=f"honest{r}-{i}", ts=ts)
+    return w, ring, workers
+
+
+def test_ring_with_in_ring_attesters_scores_below_honest_workers():
+    w, ring, workers = _ring_and_honest()
+    reps = w.scores()
+    honest = [score(reps, k) for k in workers]
+    rung = [score(reps, k) for k in ring]
+    assert min(honest) > 0
+    assert max(rung) <= 0.6 * min(honest)
+
+
+def test_ring_discount_is_the_only_difference_when_switched_off():
+    w, ring, workers = _ring_and_honest()
+    reps = w.scores(ring_factor=1.0, discount_counterparty_attesters=False)
+    # ring[i + 1] is paid in the same slots as workers[i]
+    n = len(ring)
+    assert [score(reps, ring[(i + 1) % n]) for i in range(n)] == pytest.approx([score(reps, k) for k in workers])
+    halved = w.scores(ring_factor=0.5)
+    assert score(halved, ring[1]) == pytest.approx(0.5 * score(reps, workers[0]))
+
+
+def test_reciprocal_pair_counts_as_a_ring(keys):
+    w = World()
+    w.job(keys["a"], keys["b"], attesters=[keys["c"]], rail_ref="ab")
+    w.job(keys["b"], keys["a"], attesters=[keys["c"]], rail_ref="ba")
+    full = w.scores(ring_factor=1.0)
+    assert score(w.scores(), keys["b"]) == pytest.approx(0.5 * score(full, keys["b"]))
+    assert score(w.scores(ring_max_len=3), keys["b"]) == pytest.approx(0.5 * score(full, keys["b"]))
+
+
+def test_ring_longer_than_ring_max_len_is_not_discounted():
+    w, ring, _ = _ring_and_honest(rounds=1)
+    assert score(w.scores(ring_max_len=4), ring[1]) == pytest.approx(score(w.scores(ring_factor=1.0), ring[1]))
+    assert score(w.scores(ring_max_len=5), ring[1]) < score(w.scores(ring_factor=1.0), ring[1])
+
+
+def test_attestation_from_a_counterparty_of_either_party_is_discounted(keys):
+    for side in ("payer", "payee"):
+        w = World()
+        w.job(keys["a"], keys["b"], attesters=[keys["c"]], rail_ref="ab")
+        # c has its own settled receipt with one of the parties, attested by an outsider
+        if side == "payee":
+            w.job(keys["c"], keys["b"], attesters=[keys["d"]], rail_ref="cb")
+        else:
+            w.job(keys["a"], keys["c"], attesters=[keys["d"]], rail_ref="ac")
+        reps = w.scores()
+        kept = w.scores(discount_counterparty_attesters=False)
+        if side == "payee":
+            # only the c -> b receipt counts for b; a -> b has no independent attester left
+            assert reps[keys["b"].did].receipts == 1 and kept[keys["b"].did].receipts == 2
+        else:
+            assert keys["b"].did not in reps and kept[keys["b"].did].receipts == 1
+
+
+def test_attester_with_unrelated_history_still_counts(keys):
+    w = World()
+    w.job(keys["a"], keys["b"], attesters=[keys["c"]], rail_ref="ab")
+    w.job(keys["d"], keys["c"], attesters=[keys["e"]], rail_ref="dc")   # c trades, but not with a or b
+    assert score(w.scores(), keys["b"]) > 0
+
+
+def test_counterparty_outside_window_does_not_discount(keys):
+    w = World()
+    w.job(keys["c"], keys["b"], attesters=[keys["d"]], rail_ref="old", ts=NOW - 400 * DAY)
+    w.job(keys["a"], keys["b"], attesters=[keys["c"]], rail_ref="ab")
+    assert score(w.scores(), keys["b"]) > 0
+
+
+def test_ring_params_are_validated():
+    for bad in ({"ring_factor": -0.1}, {"ring_factor": 1.5}, {"ring_factor": float("nan")},
+                {"ring_max_len": 1}, {"ring_max_len": True}, {"ring_max_len": 2.5},
+                {"discount_counterparty_attesters": 1}):
+        with pytest.raises(ValueError):
+            reputation.Params(**bad)
